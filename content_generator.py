@@ -1,7 +1,27 @@
-"""Claude APIを使ったコンテンツ生成モジュール"""
+"""Claude APIを使ったコンテンツ一括生成モジュール
 
+トークン節約戦略:
+- claude-haiku-4-5 使用 (Opusの1/5のコスト)
+- 1回のAPI呼び出しで複数ツイートを生成 (バッチ生成)
+- thinking/streamingなし
+- システムプロンプトキャッシュで繰り返しコスト削減
+"""
+
+import json
 import anthropic
+from tweet_queue import QueuedTweet
 from config import Config
+
+# システムプロンプトはキャッシュして繰り返し呼び出しのコストを削減
+_SYSTEM_PROMPT = """あなたはXのソーシャルメディア専門家です。
+指定されたトピックについて、エンゲージメントの高いツイートを複数作成します。
+
+ルール：
+- 各ツイートは280文字以内（日本語の場合は約140文字目安）
+- ハッシュタグを1〜3個含める
+- 絵文字を適切に使用する
+- 多様な切り口で作成する（情報提供・質問・意見・ユーモアなど）
+- JSONのみ返す。説明文や前置き不要。"""
 
 
 class ContentGenerator:
@@ -9,122 +29,56 @@ class ContentGenerator:
         Config.validate_anthropic_credentials()
         self._client = anthropic.Anthropic(api_key=Config.ANTHROPIC_API_KEY)
 
-    def generate_tweet(
+    def generate_batch(
         self,
-        topic: str,
-        tone: str = "informative",
+        topics: list[str],
+        count_per_topic: int = 5,
         language: str = "ja",
-    ) -> str:
-        """トピックに基づいてツイートを生成する
+    ) -> list[QueuedTweet]:
+        """複数トピックのツイートを1回のAPI呼び出しで一括生成する
 
         Args:
-            topic: ツイートのトピックやテーマ
-            tone: トーン (informative/casual/professional/humorous)
+            topics: トピックのリスト
+            count_per_topic: トピックごとのツイート数
             language: 言語 (ja/en)
         """
-        tone_map = {
-            "informative": "情報提供的で役立つ",
-            "casual": "カジュアルで親しみやすい",
-            "professional": "プロフェッショナルで信頼感のある",
-            "humorous": "ユーモアのある面白い",
-        }
-        tone_desc = tone_map.get(tone, tone)
         lang_desc = "日本語" if language == "ja" else "English"
+        total = len(topics) * count_per_topic
 
-        system_prompt = f"""あなたはXのソーシャルメディアの専門家です。
-{lang_desc}で{tone_desc}ツイートを作成してください。
-ルール：
-- {Config.MAX_TWEET_LENGTH}文字以内
-- ハッシュタグを1〜3個含める
-- 絵文字を適切に使用する
-- エンゲージメントを高める表現を使う
-- ツイート本文のみを返す（説明文や前置きは不要）"""
-
-        with self._client.messages.stream(
-            model="claude-opus-4-6",
-            max_tokens=512,
-            thinking={"type": "adaptive"},
-            system=system_prompt,
-            messages=[{"role": "user", "content": f"次のトピックについてツイートを作成してください: {topic}"}],
-        ) as stream:
-            response = stream.get_final_message()
-
-        text = next(
-            (block.text for block in response.content if block.type == "text"), ""
+        prompt = (
+            f"{lang_desc}で以下のトピックそれぞれについて{count_per_topic}件ずつ、"
+            f"合計{total}件のツイートを作成してください。\n\n"
+            f"トピック: {', '.join(topics)}\n\n"
+            f"以下のJSON形式で返してください:\n"
+            f'[{{"topic": "トピック名", "text": "ツイート本文"}}]'
         )
-        return text.strip()
 
-    def generate_thread(
-        self,
-        topic: str,
-        num_tweets: int = 3,
-        language: str = "ja",
-    ) -> list[str]:
-        """トピックに基づいてスレッドを生成する
-
-        Args:
-            topic: スレッドのトピック
-            num_tweets: スレッドのツイート数（2〜5）
-            language: 言語 (ja/en)
-        """
-        num_tweets = max(2, min(5, num_tweets))
-        lang_desc = "日本語" if language == "ja" else "English"
-
-        system_prompt = f"""あなたはXのソーシャルメディアの専門家です。
-{lang_desc}で{num_tweets}つのツイートからなるスレッドを作成してください。
-ルール：
-- 各ツイートは{Config.MAX_TWEET_LENGTH}文字以内
-- スレッド全体で1つのストーリーを語る
-- 最初のツイートで興味を引き、最後にまとめる
-- 各ツイートを「---」で区切って返す
-- ツイート本文のみを返す（番号や説明は不要）"""
-
-        with self._client.messages.stream(
-            model="claude-opus-4-6",
-            max_tokens=1024,
-            thinking={"type": "adaptive"},
-            system=system_prompt,
-            messages=[
+        response = self._client.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=4096,
+            system=[
                 {
-                    "role": "user",
-                    "content": f"次のトピックについて{num_tweets}つのツイートのスレッドを作成してください: {topic}",
+                    "type": "text",
+                    "text": _SYSTEM_PROMPT,
+                    "cache_control": {"type": "ephemeral"},  # システムプロンプトをキャッシュ
                 }
             ],
-        ) as stream:
-            response = stream.get_final_message()
-
-        text = next(
-            (block.text for block in response.content if block.type == "text"), ""
+            messages=[{"role": "user", "content": prompt}],
         )
 
-        tweets = [t.strip() for t in text.split("---") if t.strip()]
-        return tweets[:num_tweets]
-
-    def generate_reply(self, original_tweet: str, context: str = "") -> str:
-        """ツイートへの返信を生成する
-
-        Args:
-            original_tweet: 返信先のツイート
-            context: 追加のコンテキスト
-        """
-        system_prompt = f"""あなたはXのソーシャルメディアの専門家です。
-以下のツイートへの自然な返信を{Config.MAX_TWEET_LENGTH}文字以内で作成してください。
-返信文のみを返してください。"""
-
-        user_message = f"元のツイート:\n{original_tweet}"
-        if context:
-            user_message += f"\n\n追加情報:\n{context}"
-
-        with self._client.messages.stream(
-            model="claude-opus-4-6",
-            max_tokens=512,
-            thinking={"type": "adaptive"},
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_message}],
-        ) as stream:
-            response = stream.get_final_message()
-
-        text = next(
-            (block.text for block in response.content if block.type == "text"), ""
+        raw = next(
+            (block.text for block in response.content if block.type == "text"), "[]"
         )
-        return text.strip()
+
+        # JSONブロックの抽出
+        if "```" in raw:
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+
+        items = json.loads(raw.strip())
+        return [
+            QueuedTweet(text=item["text"].strip(), topic=item.get("topic", ""))
+            for item in items
+            if item.get("text", "").strip()
+        ]

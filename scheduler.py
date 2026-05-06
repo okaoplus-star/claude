@@ -1,11 +1,15 @@
-"""自動投稿スケジューラー"""
+"""自動投稿スケジューラー
+
+キューからツイートを読み込んで投稿する。
+Claude APIはキューが空になったときのみ呼び出す（トークン節約）。
+"""
 
 import time
 import signal
 import schedule
 from datetime import datetime
 from rich.console import Console
-from content_generator import ContentGenerator
+from tweet_queue import TweetQueue
 from x_poster import XPoster
 from config import Config
 
@@ -13,23 +17,29 @@ console = Console()
 
 
 class AutoPostScheduler:
-    def __init__(self, topics: list[str], tone: str = "informative", language: str = "ja"):
+    def __init__(
+        self,
+        topics: list[str],
+        language: str = "ja",
+        auto_refill: bool = True,
+        refill_count: int = 10,
+    ):
         """
         Args:
-            topics: 投稿するトピックのリスト（ランダムにローテーション）
-            tone: 投稿のトーン
+            topics: キューが空になったとき補充に使うトピック
             language: 言語
+            auto_refill: キューが空のとき自動補充するか
+            refill_count: 補充時に生成するツイート数（トピック数 × この数）
         """
         self._topics = topics
-        self._tone = tone
         self._language = language
-        self._topic_index = 0
-        self._generator = ContentGenerator()
+        self._auto_refill = auto_refill
+        self._refill_count = refill_count
+        self._queue = TweetQueue()
         self._poster = XPoster()
         self._running = False
         self._post_count = 0
 
-        # Ctrl+C でのグレースフルシャットダウン
         signal.signal(signal.SIGINT, self._handle_shutdown)
         signal.signal(signal.SIGTERM, self._handle_shutdown)
 
@@ -37,73 +47,67 @@ class AutoPostScheduler:
         console.print("\n[yellow]シャットダウン中...[/yellow]")
         self._running = False
 
-    def _next_topic(self) -> str:
-        topic = self._topics[self._topic_index % len(self._topics)]
-        self._topic_index += 1
-        return topic
+    def _refill_queue(self) -> None:
+        """キューが空のときのみClaudeを呼び出して補充する"""
+        from content_generator import ContentGenerator
 
-    def _post_job(self) -> None:
-        topic = self._next_topic()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        console.print(f"\n[cyan][{now}] 投稿を生成中...[/cyan]")
-        console.print(f"トピック: [bold]{topic}[/bold]")
-
+        console.print(
+            f"[cyan]キューが空です。ツイートを生成中... "
+            f"(トピック×{self._refill_count}件)[/cyan]"
+        )
         try:
-            text = self._generator.generate_tweet(
-                topic=topic,
-                tone=self._tone,
+            generator = ContentGenerator()
+            tweets = generator.generate_batch(
+                topics=self._topics,
+                count_per_topic=self._refill_count,
                 language=self._language,
             )
-            console.print(f"生成されたツイート:\n[green]{text}[/green]")
-
-            result = self._poster.post(text)
-
-            if result.success:
-                self._post_count += 1
-                status = "(DRY RUN) " if Config.DRY_RUN else ""
-                console.print(
-                    f"[bold green]✓ {status}投稿成功![/bold green] "
-                    f"ID: {result.tweet_id} | 合計投稿数: {self._post_count}"
-                )
-                if result.tweet_url and not Config.DRY_RUN:
-                    console.print(f"URL: {result.tweet_url}")
-            else:
-                console.print(f"[bold red]✗ 投稿失敗: {result.error}[/bold red]")
-
+            self._queue.add(tweets)
+            console.print(f"[green]{len(tweets)}件をキューに追加しました[/green]")
         except Exception as e:
-            console.print(f"[bold red]エラーが発生しました: {e}[/bold red]")
+            console.print(f"[red]生成エラー: {e}[/red]")
+
+    def _post_job(self) -> None:
+        if self._queue.size() == 0:
+            if self._auto_refill:
+                self._refill_queue()
+            else:
+                console.print("[yellow]キューが空です。`generate-batch`でツイートを追加してください[/yellow]")
+                return
+
+        tweet = self._queue.pop()
+        if tweet is None:
+            return
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        console.print(f"\n[cyan][{now}] 投稿中... (残り: {self._queue.size()}件)[/cyan]")
+        console.print(f"トピック: [bold]{tweet.topic}[/bold]")
+        console.print(f"[dim]{tweet.text}[/dim]")
+
+        result = self._poster.post(tweet.text)
+
+        if result.success:
+            self._post_count += 1
+            prefix = "(DRY RUN) " if Config.DRY_RUN else ""
+            console.print(f"[bold green]✓ {prefix}投稿成功! (累計: {self._post_count}件)[/bold green]")
+            if result.tweet_url and not Config.DRY_RUN:
+                console.print(f"  {result.tweet_url}")
+        else:
+            console.print(f"[bold red]✗ 投稿失敗: {result.error}[/bold red]")
 
     def start(self, interval_minutes: int | None = None) -> None:
-        """スケジューラーを開始する
-
-        Args:
-            interval_minutes: 投稿間隔（分）。省略時は設定ファイルの値を使用
-        """
         interval = interval_minutes or Config.POST_INTERVAL_MINUTES
         self._running = True
 
         console.print(f"[bold]X 自動投稿スケジューラーを開始します[/bold]")
-        console.print(f"投稿間隔: {interval}分")
-        console.print(f"トピック数: {len(self._topics)}")
-        console.print(f"DRY RUN: {'有効' if Config.DRY_RUN else '無効'}")
+        console.print(f"投稿間隔: {interval}分 | キュー残り: {self._queue.size()}件 | DRY RUN: {'有効' if Config.DRY_RUN else '無効'}")
         console.print("停止するには Ctrl+C を押してください\n")
 
-        # 起動直後に1回実行
         self._post_job()
-
-        # 以降は指定間隔で実行
         schedule.every(interval).minutes.do(self._post_job)
 
         while self._running:
             schedule.run_pending()
             time.sleep(10)
 
-        console.print(f"[bold]スケジューラーを停止しました。合計投稿数: {self._post_count}[/bold]")
-
-    def run_once(self, topic: str | None = None) -> None:
-        """即座に1回だけ投稿する"""
-        if topic:
-            self._topics.insert(0, topic)
-            self._topic_index = 0
-        self._post_job()
+        console.print(f"[bold]停止しました。今回の投稿数: {self._post_count}件[/bold]")
